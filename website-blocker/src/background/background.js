@@ -385,33 +385,68 @@ console.log('Background script loaded');
 // Track last known schedule state to detect transitions
 let lastScheduleState = null;
 
+// Force-remove any orphaned scheduled rules (IDs 100000-149999) from DNR
+async function forceRemoveScheduledRules() {
+  const currentRules = await chrome.declarativeNetRequest.getDynamicRules();
+  const scheduledRuleIds = currentRules
+    .filter(r => r.id >= 100000 && r.id < 150000)
+    .map(r => r.id);
+  if (scheduledRuleIds.length > 0) {
+    console.log('Force-removing orphaned scheduled rules:', scheduledRuleIds.length);
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: scheduledRuleIds,
+      addRules: []
+    });
+  }
+}
+
 // Check if schedule state has changed and update rules if needed
 async function checkScheduleTransitions() {
   try {
     const scheduledLists = await getActiveScheduledLists();
     const currentState = scheduledLists.map(l => l.id).sort().join(',');
 
-    // If service worker just started (lastScheduleState is null) AND there are active schedules,
-    // we need to regenerate rules to ensure blocking is active
-    if (lastScheduleState === null && currentState !== '') {
-      console.log('Service worker restarted with active schedules, generating rules...');
+    let schedulesActivated = false;
+
+    if (lastScheduleState === null) {
+      // Service worker just woke up — ALWAYS regenerate rules to sync
+      // DNR state with current schedule status. This fixes stale scheduled
+      // rules persisting after the schedule window has ended.
+      console.log('Service worker restarted, regenerating rules (active schedules:', currentState || 'none', ')');
       const sites = await getBlockedSites();
       const rules = await generateRules(sites);
       await updateRules(rules);
-      console.log('Rules updated for active schedules after service worker restart');
-    } else if (lastScheduleState !== null && lastScheduleState !== currentState) {
-      console.log('Schedule state changed, updating rules...');
+
+      // Safety net: if no schedules are active, force-remove any orphaned scheduled rules
+      if (currentState === '') {
+        await forceRemoveScheduledRules();
+      }
+
+      console.log('Rules synced after service worker restart');
+    } else if (lastScheduleState !== currentState) {
+      console.log('Schedule state changed:', lastScheduleState, '->', currentState);
       const sites = await getBlockedSites();
       const rules = await generateRules(sites);
       await updateRules(rules);
+
+      // Detect activation: previous state had no active schedules, now it does
+      if (lastScheduleState === '' && currentState !== '') {
+        schedulesActivated = true;
+      }
+
+      // Safety net when schedules deactivate
+      if (currentState === '') {
+        await forceRemoveScheduledRules();
+      }
+
       console.log('Rules updated for schedule transition');
     }
 
     lastScheduleState = currentState;
-    return currentState !== '';
+    return { hasActiveSchedules: currentState !== '', schedulesActivated };
   } catch (error) {
     console.error('Error checking schedule transitions:', error);
-    return false;
+    return { hasActiveSchedules: false, schedulesActivated: false };
   }
 }
 
@@ -422,6 +457,108 @@ async function setupScheduleAlarm() {
     periodInMinutes: 1
   });
   console.log('Created schedule check alarm');
+}
+
+// Enforce blocking on already-open tabs when a block activates
+// DNR only intercepts new requests, so tabs loaded before the block need explicit handling
+async function enforceBlockingOnOpenTabs() {
+  try {
+    const redirectUrl = chrome.runtime.getURL('src/pages/blocked.html');
+    const blockedHostnames = new Set();
+    const audioModeHostnames = new Set();
+
+    // 1. Check active timer
+    const activeTimer = await getActiveTimer();
+    const timerIsActive = await isTimerActive();
+
+    if (activeTimer && timerIsActive) {
+      const siteLists = await getSiteLists();
+      const activeList = siteLists.find(list => list.id === activeTimer.siteListId);
+      if (activeList && activeList.sites) {
+        for (const site of activeList.sites) {
+          const normalized = site.replace('www.', '').toLowerCase();
+          if (activeList.audioMode && normalized.includes('youtube.com')) {
+            audioModeHostnames.add(normalized);
+          } else {
+            blockedHostnames.add(normalized);
+          }
+        }
+      }
+    }
+
+    // 2. Check active scheduled lists
+    const scheduledLists = await getActiveScheduledLists();
+    for (const list of scheduledLists) {
+      if (activeTimer && timerIsActive && list.id === activeTimer.siteListId) continue;
+      for (const site of list.sites) {
+        const normalized = site.replace('www.', '').toLowerCase();
+        if (list.audioMode && normalized.includes('youtube.com')) {
+          audioModeHostnames.add(normalized);
+        } else {
+          blockedHostnames.add(normalized);
+        }
+      }
+    }
+
+    // 3. Check individual blocked sites (only when no timer is active)
+    if (!(activeTimer && timerIsActive)) {
+      const sites = await getBlockedSites();
+      for (const site of sites) {
+        const normalized = site.url.replace('www.', '').toLowerCase();
+        if (site.audioMode && normalized.includes('youtube.com')) {
+          audioModeHostnames.add(normalized);
+        } else {
+          blockedHostnames.add(normalized);
+        }
+      }
+    }
+
+    if (blockedHostnames.size === 0 && audioModeHostnames.size === 0) return;
+
+    // Redirect tabs matching blocked hostnames
+    if (blockedHostnames.size > 0) {
+      const urlPatterns = [];
+      for (const hostname of blockedHostnames) {
+        urlPatterns.push(`*://${hostname}/*`);
+        urlPatterns.push(`*://www.${hostname}/*`);
+      }
+
+      const matchingTabs = await chrome.tabs.query({ url: urlPatterns });
+      console.log('Enforcing block on', matchingTabs.length, 'open tab(s)');
+
+      for (const tab of matchingTabs) {
+        if (tab.url && tab.url.includes(chrome.runtime.id)) continue;
+        try {
+          await chrome.tabs.update(tab.id, { url: redirectUrl });
+          console.log('Redirected tab', tab.id, ':', tab.url);
+        } catch (err) {
+          console.error('Failed to redirect tab', tab.id, ':', err);
+        }
+      }
+    }
+
+    // Reload audio-mode YouTube tabs so content script re-runs with overlay
+    if (audioModeHostnames.size > 0) {
+      const audioPatterns = [];
+      for (const hostname of audioModeHostnames) {
+        audioPatterns.push(`*://${hostname}/*`);
+        audioPatterns.push(`*://www.${hostname}/*`);
+      }
+
+      const audioTabs = await chrome.tabs.query({ url: audioPatterns });
+      for (const tab of audioTabs) {
+        if (tab.url && tab.url.includes(chrome.runtime.id)) continue;
+        try {
+          await chrome.tabs.reload(tab.id);
+          console.log('Reloaded audio mode tab', tab.id, ':', tab.url);
+        } catch (err) {
+          console.error('Failed to reload audio tab', tab.id, ':', err);
+        }
+      }
+    }
+  } catch (error) {
+    console.error('Error enforcing blocking on open tabs:', error);
+  }
 }
 
 // Check for expired timers - called on startup and periodically
@@ -1320,10 +1457,13 @@ async function handleStartTimer(payload, sendResponse) {
     const sites = await getBlockedSites();
     const rules = await generateRules(sites);
     await updateRules(rules);
-    
+
+    // Enforce blocking on already-open tabs
+    await enforceBlockingOnOpenTabs();
+
     // Change icon to indicate active timer
     await updateExtensionIcon(true);
-    
+
     sendResponse({ success: true, data: timer });
   } catch (error) {
     console.error('Error in handleStartTimer:', error);
@@ -1452,7 +1592,11 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   // Handle schedule check alarm
   if (alarm.name === 'scheduleCheck') {
     try {
-      await checkScheduleTransitions();
+      const result = await checkScheduleTransitions();
+      if (result.schedulesActivated) {
+        console.log('Schedules activated, enforcing on open tabs...');
+        await enforceBlockingOnOpenTabs();
+      }
     } catch (error) {
       console.error('Error in schedule check:', error);
     }
